@@ -17,8 +17,8 @@ def analyze_repository(
     warnings = [
         *dependency_result.warnings,
         (
-            "Repository tests were not executed because isolated "
-            "sandbox execution is not yet implemented."
+            "Repository tests are not run by the static-analysis endpoint; "
+            "the agent workflow performs isolated candidate verification."
         ),
     ]
 

@@ -6,7 +6,7 @@ from src.github.routes import router as github_router
 from src.github.repository_routes import router as repository_router
 from src.analysis.routes import router as analysis_router
 from src.issues.routes import router as issues_router
-
+from src.agents.routes import router as agents_router
 
 app = FastAPI(
     title="Autonomous DevSecOps",
@@ -23,6 +23,7 @@ app.include_router(github_router)
 app.include_router(repository_router)
 app.include_router(analysis_router)
 app.include_router(issues_router)
+app.include_router(agents_router)
 
 
 @app.get("/", response_class=HTMLResponse)

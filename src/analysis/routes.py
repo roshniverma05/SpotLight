@@ -1,3 +1,7 @@
+
+"""API routes for repository analysis."""
+
+import logging
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -14,6 +18,7 @@ from src.models.repository_record import RepositoryRecord
 from src.models.repository_version import RepositoryVersion
 from src.models.user import User
 
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/analysis",
@@ -22,6 +27,7 @@ router = APIRouter(
 
 
 def get_db():
+    """Provide a database session for the request."""
     db = SessionLocal()
     try:
         yield db
@@ -38,6 +44,8 @@ def analyze_selected_repository(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """Analyze the latest acquired version of a user's GitHub repository."""
+
     repository = RepositoryRef(
         provider="github",
         owner=selection.owner,
@@ -94,8 +102,13 @@ def analyze_selected_repository(
     try:
         return analyze_repository(workspace)
 
-    except Exception as exc:
+    except Exception:
+        logger.exception(
+            "Repository analysis failed for %s/%s",
+            repository.owner,
+            repository.repository,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Repository analysis failed.",
-        ) from exc
+            detail="Repository analysis failed. Check the server logs.",
+        ) from None
