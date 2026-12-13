@@ -1,7 +1,3 @@
-
-"""Retrieve an acquired repository workspace owned by the current user."""
-
-from pathlib import Path
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -11,6 +7,7 @@ from sqlalchemy.orm import Session
 from src.models.repository import RepositoryRef, RepositoryWorkspace
 from src.models.repository_record import RepositoryRecord
 from src.models.repository_version import RepositoryVersion
+from src.repository.paths import resolve_managed_workspace
 
 
 def get_latest_workspace(
@@ -19,11 +16,7 @@ def get_latest_workspace(
     owner: str,
     repository: str,
 ) -> RepositoryWorkspace:
-    """Return the latest existing workspace for this user's GitHub repository.
 
-    Repository ownership is checked in the database query before a workspace
-    version can be returned.
-    """
     statement = (
         select(RepositoryRecord, RepositoryVersion)
         .join(
@@ -48,21 +41,24 @@ def get_latest_workspace(
             detail="No acquired workspace exists for this repository.",
         )
 
-    repository_record, version = row
-    workspace_path = Path(version.workspace_path).resolve()
+    record, version = row
 
-    if not workspace_path.is_dir():
+    try:
+        workspace_path = resolve_managed_workspace(
+            version.workspace_path
+        )
+    except (OSError, RuntimeError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="The acquired repository workspace is no longer available.",
-        )
+            detail="The acquired repository workspace is unavailable.",
+        ) from None
 
     return RepositoryWorkspace(
         workspace_id=version.workspace_id,
         repository=RepositoryRef(
             provider="github",
-            owner=repository_record.owner,
-            repository=repository_record.repository,
+            owner=record.owner,
+            repository=record.repository,
         ),
         workspace_path=workspace_path,
         commit_sha=version.commit_sha,

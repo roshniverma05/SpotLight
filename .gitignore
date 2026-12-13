@@ -238,3 +238,6 @@ workspace/
 # IDE files
 .vscode/
 .idea/
+
+# Temporary backup files
+*.bak

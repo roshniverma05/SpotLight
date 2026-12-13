@@ -1,12 +1,74 @@
+
+"""Safe dependency vulnerability analysis for repository workspaces."""
+
 import json
-import shutil
+import logging
+import os
 import subprocess
+import sys
+import tempfile
+
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+
+from packaging.requirements import Requirement, InvalidRequirement
+from packaging.utils import canonicalize_name
+from packaging.version import Version, InvalidVersion
 
 from src.analysis.models import Finding
 from src.models.repository import RepositoryWorkspace
+
+
+logger = logging.getLogger(__name__)
+
+
+MAX_MANIFEST_SIZE = 1_000_000
+MAX_MANIFESTS = 50
+MAX_DEPENDENCIES = 500
+MAX_SCANNED_DIRECTORIES = 5000
+AUDIT_TIMEOUT = 120
+
+
+IGNORED_DIRECTORIES = {
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "__pycache__",
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+    ".idea",
+    ".vscode",
+    ".next",
+    "coverage",
+    "target",
+}
+
+
+UNSUPPORTED_MANIFESTS = {
+    "pyproject.toml",
+    "poetry.lock",
+    "pipfile",
+    "pipfile.lock",
+    "uv.lock",
+    "package.json",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "go.mod",
+    "go.sum",
+    "cargo.toml",
+    "cargo.lock",
+    "composer.json",
+    "composer.lock",
+    "gemfile",
+    "gemfile.lock",
+}
 
 
 @dataclass
@@ -17,215 +79,674 @@ class DependencyAnalysisResult:
     warnings: list[str] = field(default_factory=list)
 
 
-def _find_requirement_files(workspace_path: Path) -> list[Path]:
-    """Find conventional Python requirements files in the repository."""
-    candidates = list(workspace_path.glob("requirements*.txt"))
+@dataclass(frozen=True)
+class PinnedDependency:
+    """A safely parsed dependency declaration."""
 
-    requirements_dir = workspace_path / "requirements"
-    if requirements_dir.is_dir():
-        candidates.extend(requirements_dir.rglob("*.txt"))
-
-    return sorted(
-        {
-            path.resolve()
-            for path in candidates
-            if path.is_file()
-        }
-    )
+    name: str
+    version: str
+    manifest_path: str
+    line_number: int
 
 
-def _parse_audit_output(
-    output: str,
-    manifest_path: str,
-) -> list[Finding]:
-    """Convert pip-audit JSON output into normalized findings."""
+def _is_safe_path(
+    path: Path,
+    workspace_path: Path,
+) -> bool:
+    """Reject symlinks and paths outside the repository."""
+
     try:
-        payload: Any = json.loads(output)
-    except (json.JSONDecodeError, TypeError):
-        raise ValueError("Dependency scanner returned invalid JSON") from None
+        relative = path.relative_to(workspace_path)
 
-    dependencies = (
-        payload.get("dependencies", [])
-        if isinstance(payload, dict)
-        else payload
-    )
+        current = workspace_path
 
-    if not isinstance(dependencies, list):
-        raise ValueError("Dependency scanner returned an unexpected JSON format")
+        for part in relative.parts:
+            current = current / part
 
-    findings: list[Finding] = []
+            if current.is_symlink():
+                return False
 
-    for dependency in dependencies:
-        if not isinstance(dependency, dict):
-            continue
+            is_junction = getattr(
+                current, "is_junction", None
+            )
 
-        package_name = dependency.get("name", "Unknown package")
-        package_version = dependency.get("version", "unknown")
-        vulnerabilities = dependency.get("vulns", [])
+            if is_junction and is_junction():
+                return False
 
-        if not isinstance(vulnerabilities, list):
-            continue
+        path.resolve(strict=True).relative_to(
+            workspace_path
+        )
 
-        for vulnerability in vulnerabilities:
-            if not isinstance(vulnerability, dict):
+        return True
+
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _discover_manifests(
+    workspace_path: Path,
+) -> tuple[list[Path], list[str]]:
+    """Discover supported manifests using bounded traversal."""
+
+    manifests: list[Path] = []
+    warnings: list[str] = []
+
+    directory_count = 0
+
+    def on_walk_error(error: OSError) -> None:
+        warnings.append(
+            "A repository directory could not be inspected."
+        )
+
+    for root, directories, files in os.walk(
+        workspace_path,
+        topdown=True,
+        followlinks=False,
+        onerror=on_walk_error,
+    ):
+        directory_count += 1
+
+        if directory_count > MAX_SCANNED_DIRECTORIES:
+            warnings.append(
+                "Dependency manifest discovery reached "
+                "its directory traversal limit."
+            )
+            break
+
+        root_path = Path(root)
+
+        directories[:] = sorted(
+            directory
+            for directory in directories
+            if directory.lower() not in IGNORED_DIRECTORIES
+            and _is_safe_path(
+                root_path / directory,
+                workspace_path,
+            )
+        )
+
+        for filename in sorted(files):
+
+            path = root_path / filename
+
+            if not _is_safe_path(
+                path,
+                workspace_path,
+            ):
                 continue
 
-            vulnerability_id = (
-                vulnerability.get("id")
-                or "Unknown vulnerability"
-            )
-            fix_versions = vulnerability.get("fix_versions") or []
-            aliases = vulnerability.get("aliases") or []
-            description = vulnerability.get("description") or (
-                "The vulnerability database did not provide a description."
-            )
+            if not path.is_file():
+                continue
 
-            details = [
-                f"Package: {package_name}",
-                f"Installed/resolved version: {package_version}",
-                f"Advisory: {vulnerability_id}",
-            ]
+            relative_path = path.relative_to(
+                workspace_path
+            ).as_posix()
 
-            if aliases:
-                details.append(
-                    "Aliases: " + ", ".join(str(item) for item in aliases)
-                )
+            name = filename.lower()
 
-            if fix_versions:
-                details.append(
-                    "Available fix versions: "
-                    + ", ".join(str(item) for item in fix_versions)
-                )
-            else:
-                details.append("No fix version was reported by the scanner.")
-
-            findings.append(
-                Finding(
-                    category="dependency_vulnerability",
-                    severity="unknown",
-                    title=f"Vulnerable dependency: {package_name}",
-                    description=str(description),
-                    file_path=manifest_path,
-                    rule_id=str(vulnerability_id),
-                    analyzer="pip-audit",
-                    evidence="; ".join(details),
-                )
+            in_requirements_directory = any(
+                part.lower() == "requirements"
+                for part in path.relative_to(
+                    workspace_path
+                ).parts[:-1]
             )
 
-    return findings
+            supported = (
+                name.startswith("requirements")
+                and name.endswith(".txt")
+            ) or (
+                in_requirements_directory
+                and name.endswith(".txt")
+            )
+
+            if supported:
+
+                if len(manifests) >= MAX_MANIFESTS:
+                    warnings.append(
+                        "Dependency manifest limit reached; "
+                        "additional manifests were not audited."
+                    )
+
+                    return manifests, warnings
+
+                manifests.append(path)
+
+            elif name in UNSUPPORTED_MANIFESTS:
+                warnings.append(
+                    f"Unsupported dependency manifest: "
+                    f"{relative_path}. "
+                    "Its dependencies were not audited."
+                )
+
+    return manifests, warnings
 
 
-def _audit_requirements_file(
+def _parse_manifest(
+    manifest: Path,
     workspace_path: Path,
-    manifest_path: Path,
-) -> DependencyAnalysisResult:
-    """Audit one requirements file without scanning the application's environment."""
-    relative_manifest = manifest_path.relative_to(workspace_path).as_posix()
+) -> tuple[list[PinnedDependency], list[str]]:
+    """Extract exact package versions without dependency resolution."""
 
-    if shutil.which("pip-audit") is None:
-        return DependencyAnalysisResult(
-            warnings=[
-                "Dependency analysis was skipped because pip-audit is not installed."
-            ]
-        )
+    dependencies: list[PinnedDependency] = []
+    warnings: list[str] = []
 
-    command = [
-        "pip-audit",
-        "--format=json",
-        "--requirement",
-        str(manifest_path),
-    ]
+    relative_path = manifest.relative_to(
+        workspace_path
+    ).as_posix()
 
     try:
-        completed = subprocess.run(
-            command,
-            cwd=workspace_path,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return DependencyAnalysisResult(
-            warnings=[
-                f"Dependency analysis timed out for {relative_manifest}."
-            ]
-        )
-    except OSError:
-        return DependencyAnalysisResult(
-            warnings=[
-                f"Dependency analysis could not start for {relative_manifest}."
-            ]
-        )
+        if not _is_safe_path(
+            manifest,
+            workspace_path,
+        ):
+            raise ValueError("Unsafe manifest path")
 
-    # pip-audit may return a nonzero exit code when vulnerabilities are found.
-    # Therefore, inspect the JSON output before interpreting the exit code.
-    if completed.stdout.strip():
-        try:
-            findings = _parse_audit_output(
-                completed.stdout,
-                relative_manifest,
+        if manifest.stat().st_size > MAX_MANIFEST_SIZE:
+            return [], [
+                f"Manifest skipped because it exceeds "
+                f"the size limit: {relative_path}."
+            ]
+
+        with manifest.open("rb") as file:
+            raw = file.read(MAX_MANIFEST_SIZE + 1)
+
+        if len(raw) > MAX_MANIFEST_SIZE:
+            return [], [
+                f"Manifest exceeds the size limit: "
+                f"{relative_path}."
+            ]
+
+        content = raw.decode("utf-8-sig")
+
+    except (OSError, UnicodeError, ValueError):
+        return [], [
+            f"Could not safely read manifest: "
+            f"{relative_path}."
+        ]
+
+    continuation = False
+
+    for line_number, raw_line in enumerate(
+        content.splitlines(),
+        start=1,
+    ):
+        line = raw_line.strip()
+
+        location = f"{relative_path}:{line_number}"
+
+        if continuation:
+            continuation = line.endswith("\\")
+            continue
+
+        if not line or line.startswith("#"):
+            continue
+
+        if line.endswith("\\"):
+            continuation = True
+
+            warnings.append(
+                f"Multiline requirement skipped at {location}."
             )
-        except ValueError:
-            findings = None
+            continue
 
-        if findings is not None:
-            result = DependencyAnalysisResult(findings=findings)
+        if line.startswith("-"):
+            warnings.append(
+                f"Requirement directive skipped at {location}. "
+                "Includes, indexes, constraints and editable "
+                "installations are not followed."
+            )
+            continue
 
-            if completed.returncode != 0 and not findings:
-                result.warnings.append(
-                    f"Dependency analysis could not be completed for "
-                    f"{relative_manifest}; inspect sanitized server logs."
+        # Remove ordinary inline comments.
+        if " #" in line:
+            line = line.split(" #", 1)[0].strip()
+
+        try:
+            requirement = Requirement(line)
+
+        except InvalidRequirement:
+            warnings.append(
+                f"Unsupported requirement at {location}."
+            )
+            continue
+
+        if requirement.url is not None:
+            warnings.append(
+                f"Direct URL or repository dependency "
+                f"skipped at {location}."
+            )
+            continue
+
+        if requirement.marker is not None:
+            warnings.append(
+                f"Conditional dependency skipped at {location}; "
+                "the target environment is not established."
+            )
+            continue
+
+        if requirement.extras:
+            warnings.append(
+                f"Optional dependency extras are not "
+                f"resolved at {location}."
+            )
+
+        specifiers = list(requirement.specifier)
+
+        if (
+            len(specifiers) != 1
+            or specifiers[0].operator != "=="
+            or "*" in specifiers[0].version
+        ):
+            warnings.append(
+                f"Unpinned dependency skipped at {location}."
+            )
+            continue
+
+        try:
+            version = str(
+                Version(specifiers[0].version)
+            )
+
+        except InvalidVersion:
+            warnings.append(
+                f"Invalid package version at {location}."
+            )
+            continue
+
+        dependencies.append(
+            PinnedDependency(
+                name=canonicalize_name(requirement.name),
+                version=version,
+                manifest_path=relative_path,
+                line_number=line_number,
+            )
+        )
+
+    return dependencies, warnings
+
+
+def _audit_dependencies(
+    dependencies: list[PinnedDependency],
+) -> DependencyAnalysisResult:
+    """Audit sanitized exact pins without invoking pip resolution."""
+
+    result = DependencyAnalysisResult()
+
+    locations: dict[
+        tuple[str, str],
+        list[PinnedDependency],
+    ] = {}
+
+    for dependency in dependencies:
+
+        key = (
+            dependency.name,
+            dependency.version,
+        )
+
+        locations.setdefault(
+            key, []
+        ).append(dependency)
+
+    # Keep conflicting versions in separate audit batches.
+    # This avoids combining different versions of the same
+    # package into a single requirements file.
+
+    batches: list[dict[str, str]] = []
+
+    for name, version in sorted(locations):
+
+        for batch in batches:
+            if name not in batch:
+                batch[name] = version
+                break
+
+        else:
+            batches.append({name: version})
+
+    deadline = __import__("time").monotonic() + AUDIT_TIMEOUT
+
+    for batch in batches:
+
+        remaining_time = (
+            deadline - __import__("time").monotonic()
+        )
+
+        if remaining_time <= 0:
+            result.warnings.append(
+                "Dependency audit reached its total time limit. "
+                "Remaining batches were not checked."
+            )
+            break
+
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="spotlight-audit-"
+            ) as temporary_directory:
+
+                temp_path = Path(temporary_directory)
+
+                requirements_path = (
+                    temp_path / "sanitized-requirements.txt"
                 )
 
-            return result
+                requirements_path.write_text(
+                    "\n".join(
+                        f"{name}=={version}"
+                        for name, version in sorted(
+                            batch.items()
+                        )
+                    ) + "\n",
+                    encoding="utf-8",
+                )
 
-    return DependencyAnalysisResult(
-        warnings=[
-            f"Dependency analysis could not produce valid results for "
-            f"{relative_manifest}; inspect sanitized server logs."
-        ]
-    )
+                command = [
+                    sys.executable,
+                    "-I",
+                    "-m",
+                    "pip_audit",
+                    "--format=json",
+                    "--requirement",
+                    str(requirements_path),
+                    "--no-deps",
+                    "--disable-pip",
+                    "--progress-spinner=off",
+                    "--vulnerability-service=pypi",
+                ]
+
+                completed = subprocess.run(
+                    command,
+                    cwd=temp_path,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=remaining_time,
+                    check=False,
+                )
+
+        except subprocess.TimeoutExpired:
+            result.warnings.append(
+                "Dependency vulnerability lookup timed out. "
+                "Coverage is incomplete."
+            )
+            break
+
+        except OSError:
+            result.warnings.append(
+                "Dependency scanner could not be executed."
+            )
+            break
+
+        try:
+            payload = json.loads(completed.stdout)
+
+            audited_dependencies = (
+                payload.get("dependencies")
+                if isinstance(payload, dict)
+                else payload
+            )
+
+            if not isinstance(
+                audited_dependencies, list
+            ):
+                raise ValueError("Invalid audit result")
+
+        except (ValueError, TypeError):
+            result.warnings.append(
+                "Dependency scanner did not return valid "
+                "results for an audit batch."
+            )
+            continue
+
+        reported: set[tuple[str, str]] = set()
+
+        batch_keys = set(batch.items())
+
+        batch_findings = 0
+
+        for audited in audited_dependencies:
+
+            if not isinstance(audited, dict):
+                continue
+
+            name = canonicalize_name(
+                str(audited.get("name", ""))
+            )
+
+            if audited.get("skip_reason"):
+                result.warnings.append(
+                    f"Vulnerability lookup skipped package "
+                    f"{name}."
+                )
+                continue
+
+            try:
+                version = str(
+                    Version(str(audited.get("version", "")))
+                )
+
+            except InvalidVersion:
+                continue
+
+            key = (name, version)
+
+            if key not in batch_keys:
+                continue
+
+            vulnerabilities = audited.get("vulns")
+
+            if not isinstance(vulnerabilities, list):
+                continue
+
+            reported.add(key)
+
+            for vulnerability in vulnerabilities:
+
+                if not isinstance(vulnerability, dict):
+                    result.warnings.append(
+                        f"Invalid advisory data for {name}."
+                    )
+                    continue
+
+                advisory_id = str(
+                    vulnerability.get("id")
+                    or "unknown-advisory"
+                )
+
+                aliases = (
+                    vulnerability.get("aliases") or []
+                )
+
+                fix_versions = (
+                    vulnerability.get("fix_versions") or []
+                )
+
+                description = str(
+                    vulnerability.get("description")
+                    or "A known vulnerability was reported "
+                    "for this dependency version."
+                )
+
+                evidence = [
+                    f"Package: {name}",
+                    f"Declared version: {version}",
+                    f"Advisory: {advisory_id}",
+                ]
+
+                if aliases:
+                    evidence.append(
+                        "Aliases: "
+                        + ", ".join(map(str, aliases))
+                    )
+
+                if fix_versions:
+                    evidence.append(
+                        "Reported fix versions: "
+                        + ", ".join(map(str, fix_versions))
+                    )
+
+                else:
+                    evidence.append(
+                        "No fix version reported."
+                    )
+
+                for dependency in locations[key]:
+
+                    result.findings.append(
+                        Finding(
+                            category="dependency_vulnerability",
+                            severity="unknown",
+                            title=(
+                                f"Vulnerable dependency: "
+                                f"{name}=={version}"
+                            ),
+                            description=description,
+                            file_path=dependency.manifest_path,
+                            line_start=dependency.line_number,
+                            line_end=dependency.line_number,
+                            rule_id=advisory_id,
+                            analyzer="pip-audit",
+                            evidence="; ".join(evidence),
+                        )
+                    )
+
+                    batch_findings += 1
+
+        missing = batch_keys - reported
+
+        for name, version in sorted(missing):
+            result.warnings.append(
+                f"No complete audit result for "
+                f"{name}=={version}."
+            )
+
+        if completed.returncode not in {0, 1}:
+            result.warnings.append(
+                "Dependency scanner returned an "
+                "unexpected exit status."
+            )
+
+        elif completed.returncode == 1 and not batch_findings:
+            result.warnings.append(
+                "Dependency scanner returned a nonzero "
+                "status without vulnerability findings."
+            )
+
+    return result
 
 
 def run_dependency_analysis(
     workspace: RepositoryWorkspace,
 ) -> DependencyAnalysisResult:
-    """Audit declared Python requirements and report scanner limitations."""
-    workspace_path = Path(workspace.workspace_path).resolve()
+    """Audit explicitly pinned Python dependencies safely."""
 
-    if not workspace_path.is_dir():
-        return DependencyAnalysisResult(
-            warnings=["Dependency analysis skipped: repository workspace is unavailable."]
-        )
+    result = DependencyAnalysisResult()
 
-    requirement_files = _find_requirement_files(workspace_path)
+    try:
+        workspace_path = Path(
+            workspace.workspace_path
+        ).resolve(strict=True)
 
-    if not requirement_files:
-        if (workspace_path / "pyproject.toml").is_file():
-            return DependencyAnalysisResult(
-                warnings=[
-                    "A pyproject.toml was detected, but no requirements file "
-                    "was found. This analyzer currently does not audit "
-                    "pyproject.toml declarations directly."
-                ]
-            )
-
+    except (OSError, RuntimeError):
         return DependencyAnalysisResult(
             warnings=[
-                "No supported Python requirements files were found; "
-                "Python dependency analysis was skipped."
+                "Dependency analysis skipped: "
+                "repository workspace is unavailable."
             ]
         )
 
-    combined = DependencyAnalysisResult()
-
-    for manifest_path in requirement_files:
-        result = _audit_requirements_file(
-            workspace_path,
-            manifest_path,
+    if not workspace_path.is_dir():
+        return DependencyAnalysisResult(
+            warnings=[
+                "Dependency analysis skipped: "
+                "repository workspace is unavailable."
+            ]
         )
-        combined.findings.extend(result.findings)
-        combined.warnings.extend(result.warnings)
 
-    return combined
+    manifests, discovery_warnings = (
+        _discover_manifests(workspace_path)
+    )
+
+    result.warnings.extend(discovery_warnings)
+
+    if not manifests:
+        result.warnings.append(
+            "No supported Python requirements "
+            "manifests were found."
+        )
+
+        return result
+
+    dependencies: list[PinnedDependency] = []
+
+    for manifest in manifests:
+
+        parsed, warnings = _parse_manifest(
+            manifest,
+            workspace_path,
+        )
+
+        result.warnings.extend(warnings)
+
+        available = (
+            MAX_DEPENDENCIES - len(dependencies)
+        )
+
+        if len(parsed) > available:
+            dependencies.extend(parsed[:available])
+
+            result.warnings.append(
+                "Dependency declaration limit reached. "
+                "Additional declarations were not audited."
+            )
+            break
+
+        dependencies.extend(parsed)
+
+    if not dependencies:
+        result.warnings.append(
+            "No safely auditable pinned dependencies "
+            "were found."
+        )
+
+        return result
+
+    logger.info(
+        "Dependency analysis started: "
+        "manifests=%d pinned_declarations=%d",
+        len(manifests),
+        len(dependencies),
+    )
+
+    audit_result = _audit_dependencies(
+        dependencies
+    )
+
+    result.findings.extend(
+        audit_result.findings
+    )
+
+    result.warnings.extend(
+        audit_result.warnings
+    )
+
+    result.warnings.append(
+        "Dependency analysis covers explicitly pinned "
+        "Python package declarations only. Unlisted "
+        "transitive dependencies, conditional dependencies "
+        "and unsupported ecosystems are not verified."
+    )
+
+    result.warnings = list(
+        dict.fromkeys(result.warnings)
+    )
+
+    logger.info(
+        "Dependency analysis completed: "
+        "findings=%d warnings=%d",
+        len(result.findings),
+        len(result.warnings),
+    )
+
+    return result

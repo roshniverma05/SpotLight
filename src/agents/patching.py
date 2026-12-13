@@ -13,7 +13,7 @@ from typing import Any
 from config.settings import settings
 from src.analysis.process import minimal_env, tool_path
 from src.models.repository import RepositoryWorkspace
-
+from src.repository.paths import resolve_managed_workspace
 
 IGNORED_NAMES = {
     ".git", ".venv", "venv", "env", "node_modules",
@@ -168,7 +168,10 @@ def create_candidate_and_apply_patch(
     attempt: int,
     patch: str,
 ) -> Path:
-    """Copy the repository into a managed candidate and apply a validated diff."""
+    """Apply a validated patch to an isolated managed candidate."""
+
+    import hashlib
+
     _validate_patch_paths(patch)
 
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", run_id):
@@ -177,102 +180,467 @@ def create_candidate_and_apply_patch(
     if attempt < 1:
         raise ValueError("Attempt number must be at least 1.")
 
-    source = Path(workspace.workspace_path).resolve()
-
-    if not source.is_dir():
-        raise FileNotFoundError("The acquired repository workspace is unavailable.")
+    source = resolve_managed_workspace(
+        workspace.workspace_path
+    )
 
     _reject_existing_symlinks(source)
 
-    managed_root = Path(settings.WORKSPACE_DIR).resolve() / "agent_candidates"
-    managed_root.mkdir(parents=True, exist_ok=True)
+    workspace_root = Path(
+        settings.WORKSPACE_DIR
+    ).resolve()
 
-    candidates_root = (managed_root / run_id).resolve()
+    managed_root = workspace_root / "agent_candidates"
 
-    if managed_root.resolve() not in candidates_root.parents:
-        raise ValueError("Candidate directory escaped its managed root.")
+    if managed_root.is_symlink():
+        raise ValueError("Unsafe candidate root.")
 
-    candidates_root.mkdir(parents=True, exist_ok=True)
+    if getattr(managed_root, "is_junction", lambda: False)():
+        raise ValueError("Unsafe candidate root junction.")
 
-    candidate = (candidates_root / f"attempt-{attempt}").resolve()
-
-    if candidates_root not in candidate.parents:
-        raise ValueError("Candidate path escaped its managed directory.")
-
-    if candidate.exists() or candidate.is_symlink():
-        if candidate.is_symlink() or not candidate.is_dir():
-            raise ValueError("Candidate path is not a safe directory.")
-        shutil.rmtree(candidate)
-
-    shutil.copytree(
-        source,
-        candidate,
-        symlinks=False,
-        ignore=_copy_ignore,
+    managed_root.mkdir(
+        parents=True,
+        exist_ok=True,
     )
 
-    _reject_existing_symlinks(candidate)
+    managed_root = managed_root.resolve()
+
+    if (
+        source == workspace_root
+        or source == managed_root
+        or source in managed_root.parents
+        or managed_root in source.parents
+    ):
+        raise ValueError(
+            "Invalid source workspace for candidate creation."
+        )
+
+    candidates_root = managed_root / run_id
+
+    if (
+        candidates_root.is_symlink()
+        or getattr(
+            candidates_root,
+            "is_junction",
+            lambda: False,
+        )()
+    ):
+        raise ValueError("Unsafe candidate run directory.")
+
+    candidates_root = candidates_root.resolve()
+
+    if managed_root not in candidates_root.parents:
+        raise ValueError(
+            "Candidate directory escaped its managed root."
+        )
+
+    candidates_root.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    candidate = candidates_root / f"attempt-{attempt}"
+
+    if (
+        candidate.is_symlink()
+        or getattr(
+            candidate,
+            "is_junction",
+            lambda: False,
+        )()
+    ):
+        raise ValueError("Unsafe candidate path.")
+
+    candidate = candidate.resolve()
+
+    if candidates_root not in candidate.parents:
+        raise ValueError(
+            "Candidate path escaped its managed directory."
+        )
+
+    if candidate.exists():
+        if not candidate.is_dir():
+            raise ValueError(
+                "Candidate path is not a safe directory."
+            )
+
+        shutil.rmtree(candidate)
+
+    def snapshot(root: Path) -> dict[str, str]:
+        """Fingerprint copied repository content."""
+
+        hashes = {}
+
+        for current, directories, filenames in os.walk(
+            root,
+            topdown=True,
+            followlinks=False,
+        ):
+
+            current_path = Path(current)
+
+            ignored = _copy_ignore(
+                str(current_path),
+                directories + filenames,
+            )
+
+            directories[:] = [
+                name
+                for name in directories
+                if name not in ignored
+            ]
+
+            for name in directories:
+
+                directory = current_path / name
+
+                if (
+                    directory.is_symlink()
+                    or getattr(
+                        directory,
+                        "is_junction",
+                        lambda: False,
+                    )()
+                ):
+                    raise ValueError(
+                        "Unsafe directory in repository."
+                    )
+
+            for name in filenames:
+
+                if name in ignored:
+                    continue
+
+                file = current_path / name
+
+                if file.is_symlink() or not file.is_file():
+                    raise ValueError(
+                        "Unsafe file in repository."
+                    )
+
+                digest = hashlib.sha256()
+
+                with file.open("rb") as stream:
+
+                    for chunk in iter(
+                        lambda: stream.read(65536),
+                        b"",
+                    ):
+                        digest.update(chunk)
+
+                hashes[
+                    file.relative_to(root).as_posix()
+                ] = digest.hexdigest()
+
+        return hashes
+
+    original_hashes = snapshot(source)
+
+    expected_changes = {}
+
+    current_file = None
+
+    for line in patch.split("\n"):
+
+        if line.startswith("diff --git "):
+
+            match = re.fullmatch(
+                r"diff --git a/([A-Za-z0-9_./-]+) b/([A-Za-z0-9_./-]+)",
+                line,
+            )
+
+            if not match or match.group(1) != match.group(2):
+
+                raise ValueError(
+                    "Unsupported patch file header."
+                )
+
+            current_file = match.group(1)
+
+            if current_file in expected_changes:
+
+                raise ValueError(
+                    "Duplicate patch file section."
+                )
+
+            expected_changes[current_file] = None
+
+        elif line.startswith("index "):
+
+            match = re.fullmatch(
+                r"index ([0-9a-f]{64})\.\.([0-9a-f]{64})",
+                line,
+            )
+
+            if match and current_file is not None:
+
+                if expected_changes[current_file] is not None:
+
+                    raise ValueError(
+                        "Duplicate patch fingerprint."
+                    )
+
+                expected_changes[current_file] = (
+                    match.group(1),
+                    match.group(2),
+                )
+
+    fingerprinted = any(
+        value is not None
+        for value in expected_changes.values()
+    )
+
+    if fingerprinted:
+
+        if any(
+            value is None
+            for value in expected_changes.values()
+        ):
+
+            raise ValueError(
+                "Incomplete patch fingerprints."
+            )
+
+        for name, hashes in expected_changes.items():
+
+            before_hash, after_hash = hashes
+
+            if original_hashes.get(name) != before_hash:
+
+                raise ValueError(
+                    "Patch original fingerprint mismatch."
+                )
+
+            if before_hash == after_hash:
+
+                raise ValueError(
+                    "Patch fingerprints indicate no change."
+                )
+
+        # These fingerprints represent raw file bytes,
+        # not Git blob object identifiers.
+        # Remove them before invoking Git apply.
+
+        patch = re.sub(
+            r"(?m)^index [0-9a-f]{64}\.\.[0-9a-f]{64}\n",
+            "",
+            patch,
+        )
+
+    # Binary transmission prevents Windows subprocess
+    # text mode from converting LF patch lines to CRLF.
+
+    patch_bytes = patch.encode("utf-8")
 
     env = minimal_env()
+
+    # Remove inherited Git repository overrides.
+
+    for key in list(env):
+        if key.upper().startswith("GIT_"):
+            env.pop(key, None)
+
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_ATTR_NOSYSTEM"] = "1"
 
     git = tool_path("git")
 
-    initialized = subprocess.run(
-        [git, "init", "--quiet"],
-        cwd=candidate,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    git_prefix = [
+        git,
+        "-c", "core.autocrlf=false",
+        "-c", "core.eol=lf",
+        "-c", "core.safecrlf=false",
+        "-c", "core.attributesFile=" + os.devnull,
+    ]
 
-    if initialized.returncode != 0:
-        raise RuntimeError("Could not initialize the candidate workspace.")
+    def run_git(arguments, data=None):
 
-    checked = subprocess.run(
-        [
-            git, "apply", "--check",
-            "--whitespace=nowarn", "-",
-        ],
-        cwd=candidate,
-        env=env,
-        input=patch,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+        return subprocess.run(
+            git_prefix + arguments,
+            cwd=candidate,
+            env=env,
+            input=data,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
 
-    if checked.returncode != 0:
-        detail = (checked.stderr or checked.stdout or "Patch check failed.").strip()
-        raise ValueError(f"Patch does not apply cleanly: {detail[:1200]}")
+    def output(result):
 
-    applied = subprocess.run(
-        [
-            git, "apply",
-            "--whitespace=nowarn", "-",
-        ],
-        cwd=candidate,
-        env=env,
-        input=patch,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-
-    if applied.returncode != 0:
-        detail = (
-            applied.stderr or applied.stdout or "Patch application failed."
+        return (
+            result.stderr + result.stdout
+        ).decode(
+            "utf-8",
+            errors="replace",
         ).strip()
-        raise ValueError(f"Could not apply patch: {detail[:1200]}")
 
-    _reject_existing_symlinks(candidate)
+    try:
 
-    return candidate
+        shutil.copytree(
+            source,
+            candidate,
+            symlinks=False,
+            ignore=_copy_ignore,
+        )
+
+        _reject_existing_symlinks(candidate)
+
+        before_hashes = snapshot(candidate)
+
+        if before_hashes != original_hashes:
+            raise ValueError(
+                "Candidate copy does not match original source."
+            )
+
+        initialized = run_git([
+            "init",
+            "--quiet",
+            "--template=",
+        ])
+
+        if initialized.returncode != 0:
+            raise RuntimeError(
+                "Could not initialize candidate workspace."
+            )
+
+        boundary = run_git([
+            "rev-parse",
+            "--show-toplevel",
+        ])
+
+        if boundary.returncode != 0:
+            raise RuntimeError(
+                "Could not verify candidate Git boundary."
+            )
+
+        actual_root = Path(
+            boundary.stdout.decode("utf-8").strip()
+        ).resolve()
+
+        if actual_root != candidate:
+            raise ValueError(
+                "Git repository boundary mismatch."
+            )
+
+        checked = run_git(
+            [
+                "apply",
+                "--verbose",
+                "--check",
+                "--whitespace=nowarn",
+                "-",
+            ],
+            patch_bytes,
+        )
+
+        check_detail = output(checked)
+
+        if (
+            checked.returncode != 0
+            or "skipped patch" in check_detail.lower()
+        ):
+            raise ValueError(
+                "Patch does not apply cleanly: "
+                + check_detail[:1200]
+            )
+
+        applied = run_git(
+            [
+                "apply",
+                "--verbose",
+                "--whitespace=nowarn",
+                "-",
+            ],
+            patch_bytes,
+        )
+
+        apply_detail = output(applied)
+
+        if (
+            applied.returncode != 0
+            or "skipped patch" in apply_detail.lower()
+        ):
+            raise ValueError(
+                "Could not apply patch: "
+                + apply_detail[:1200]
+            )
+
+        _reject_existing_symlinks(candidate)
+
+        after_hashes = snapshot(candidate)
+
+        changed_files = {
+            name
+            for name in (
+                before_hashes.keys()
+                | after_hashes.keys()
+            )
+            if before_hashes.get(name)
+            != after_hashes.get(name)
+        }
+
+        if not changed_files:
+            raise ValueError(
+                "Patch reported success without changing source."
+            )
+
+        if expected_changes:
+
+            if changed_files != set(expected_changes):
+
+                raise ValueError(
+                    "Unexpected candidate file modifications."
+                )
+
+        if fingerprinted:
+
+            for name, hashes in expected_changes.items():
+
+                before_hash, after_hash = hashes
+
+                if after_hashes.get(name) != after_hash:
+
+                    raise ValueError(
+                        "Candidate resulting fingerprint mismatch."
+                    )
+
+        # Confirm the applied diff can be reversed.
+
+        reverse_check = run_git(
+            [
+                "apply",
+                "--reverse",
+                "--check",
+                "--whitespace=nowarn",
+                "-",
+            ],
+            patch_bytes,
+        )
+
+        if reverse_check.returncode != 0:
+            raise ValueError(
+                "Applied patch failed reverse validation."
+            )
+
+        # Confirm original repository was not modified.
+
+        if snapshot(source) != original_hashes:
+            raise ValueError(
+                "Original repository integrity check failed."
+            )
+
+        return candidate
+
+    except Exception:
+
+        # Never return a partially repaired candidate.
+
+        if candidate.is_dir() and not candidate.is_symlink():
+            shutil.rmtree(candidate)
+
+        raise
 
 
 def persist_run_manifest(state: dict[str, Any]) -> None:

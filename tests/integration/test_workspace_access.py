@@ -1,4 +1,3 @@
-
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -6,10 +5,12 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 
+from config.settings import settings
 from src.repository.workspace import get_latest_workspace
 
 
 class FakeDB:
+
     def __init__(self, row=None):
         self.row = row
         self.statement = None
@@ -22,27 +23,26 @@ class FakeDB:
         return self.row
 
 
-def test_missing_workspace_returns_404():
-    db = FakeDB()
+@pytest.fixture
+def managed_root(tmp_path, monkeypatch):
 
-    with pytest.raises(HTTPException) as exc:
-        get_latest_workspace(
-            db=db,
-            user_id=uuid4(),
-            owner="example-owner",
-            repository="example-repo",
-        )
+    root = tmp_path / "workspace"
+    root.mkdir()
 
-    assert exc.value.status_code == 404
+    monkeypatch.setattr(
+        settings,
+        "WORKSPACE_DIR",
+        root,
+    )
+
+    return root
 
 
-def test_existing_workspace_returns_repository_workspace(tmp_path):
+def make_workspace_record(workspace_path):
+
     user_id = uuid4()
     workspace_id = uuid4()
     repository_id = uuid4()
-
-    workspace_path = tmp_path / "repo"
-    workspace_path.mkdir()
 
     record = SimpleNamespace(
         id=repository_id,
@@ -59,7 +59,36 @@ def test_existing_workspace_returns_repository_workspace(tmp_path):
         commit_sha="abcdef1234567",
     )
 
-    db = FakeDB(row=(record, version))
+    return user_id, workspace_id, FakeDB(
+        row=(record, version)
+    )
+
+
+def test_missing_workspace_returns_404():
+
+    db = FakeDB()
+
+    with pytest.raises(HTTPException) as exc:
+        get_latest_workspace(
+            db=db,
+            user_id=uuid4(),
+            owner="example-owner",
+            repository="example-repo",
+        )
+
+    assert exc.value.status_code == 404
+
+
+def test_existing_workspace_returns_repository_workspace(
+    managed_root,
+):
+
+    workspace_path = managed_root / "repo"
+    workspace_path.mkdir()
+
+    user_id, workspace_id, db = make_workspace_record(
+        workspace_path
+    )
 
     result = get_latest_workspace(
         db=db,
@@ -73,3 +102,82 @@ def test_existing_workspace_returns_repository_workspace(tmp_path):
     assert result.repository.repository == "example-repo"
     assert result.workspace_path == workspace_path.resolve()
     assert result.commit_sha == "abcdef1234567"
+
+
+def test_workspace_outside_managed_root_is_rejected(
+    managed_root,
+    tmp_path,
+):
+
+    outside_path = tmp_path / "outside"
+    outside_path.mkdir()
+
+    user_id, _, db = make_workspace_record(
+        outside_path
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        get_latest_workspace(
+            db=db,
+            user_id=user_id,
+            owner="example-owner",
+            repository="example-repo",
+        )
+
+    assert exc.value.status_code == 404
+
+
+def test_deleted_workspace_is_rejected(managed_root):
+
+    missing_path = managed_root / "deleted-repo"
+
+    user_id, _, db = make_workspace_record(
+        missing_path
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        get_latest_workspace(
+            db=db,
+            user_id=user_id,
+            owner="example-owner",
+            repository="example-repo",
+        )
+
+    assert exc.value.status_code == 404
+
+
+def test_managed_root_itself_is_rejected(managed_root):
+
+    user_id, _, db = make_workspace_record(
+        managed_root
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        get_latest_workspace(
+            db=db,
+            user_id=user_id,
+            owner="example-owner",
+            repository="example-repo",
+        )
+
+    assert exc.value.status_code == 404
+
+
+def test_workspace_file_is_rejected(managed_root):
+
+    file_path = managed_root / "not-a-repository.txt"
+    file_path.write_text("test", encoding="utf-8")
+
+    user_id, _, db = make_workspace_record(
+        file_path
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        get_latest_workspace(
+            db=db,
+            user_id=user_id,
+            owner="example-owner",
+            repository="example-repo",
+        )
+
+    assert exc.value.status_code == 404

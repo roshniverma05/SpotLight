@@ -1,3 +1,4 @@
+
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -5,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
+from config.settings import settings
 from src.auth.dependencies import get_current_user, get_db
 from src.github.encryption import encrypt_token
 from src.github.oauth import (
@@ -15,7 +17,6 @@ from src.github.oauth import (
 from src.models.github_authorization import GitHubAuthorization
 from src.models.github_oauth_state import GitHubOAuthState
 from src.models.user import User
-from config.settings import settings
 
 
 router = APIRouter(
@@ -62,6 +63,7 @@ def authorize_github(
             url=authorization_url,
             status_code=status.HTTP_302_FOUND,
         )
+
         response.set_cookie(
             key=OAUTH_STATE_COOKIE,
             value=state,
@@ -71,6 +73,7 @@ def authorize_github(
             samesite="lax",
             path="/auth/github/callback",
         )
+
         return response
 
     except Exception:
@@ -84,13 +87,32 @@ def authorize_github(
 @router.get("/callback")
 def github_callback(
     request: Request,
-    code: str,
-    state: str,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
     db: Session = Depends(get_db),
 ):
+    # Handle authorization denial or cancellation by the user.
+    if error:
+        response = RedirectResponse(
+            url="/",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+        response.delete_cookie(
+            key=OAUTH_STATE_COOKIE,
+            path="/auth/github/callback",
+            secure=settings.ENVIRONMENT.lower() == "production",
+            httponly=True,
+            samesite="lax",
+        )
+        return response
+
+    if not code or not state:
+        raise _invalid_state()
+
     cookie_state = request.cookies.get(OAUTH_STATE_COOKIE)
 
-    # Require the callback state to match the initiating browser's cookie.
+    # Ensure callback state matches the initiating browser.
     if (
         not cookie_state
         or not secrets.compare_digest(cookie_state, state)
@@ -119,7 +141,7 @@ def github_callback(
 
     user_id = oauth_state.user_id
 
-    # Consume the state before external calls; it cannot be reused.
+    # Consume state before external calls to prevent replay.
     db.delete(oauth_state)
     db.commit()
 
@@ -137,6 +159,7 @@ def github_callback(
 
     except HTTPException:
         raise
+
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -157,7 +180,9 @@ def github_callback(
 
         refresh_token = token_data.get("refresh_token")
         encrypted_refresh_token = (
-            encrypt_token(refresh_token) if refresh_token else None
+            encrypt_token(refresh_token)
+            if refresh_token
+            else None
         )
 
         now = datetime.now(timezone.utc)
@@ -172,6 +197,7 @@ def github_callback(
         refresh_expires_in = token_data.get(
             "refresh_token_expires_in"
         )
+
         refresh_token_expires_at = (
             now + timedelta(seconds=int(refresh_expires_in))
             if refresh_expires_in is not None
@@ -180,7 +206,9 @@ def github_callback(
 
         authorization = (
             db.query(GitHubAuthorization)
-            .filter(GitHubAuthorization.user_id == user_id)
+            .filter(
+                GitHubAuthorization.user_id == user_id
+            )
             .with_for_update()
             .first()
         )
@@ -188,10 +216,19 @@ def github_callback(
         if authorization:
             authorization.github_user_id = str(github_user_id)
             authorization.github_username = github_username
-            authorization.access_token_encrypted = encrypted_access_token
-            authorization.refresh_token_encrypted = encrypted_refresh_token
-            authorization.access_token_expires_at = access_token_expires_at
-            authorization.refresh_token_expires_at = refresh_token_expires_at
+            authorization.access_token_encrypted = (
+                encrypted_access_token
+            )
+            authorization.refresh_token_encrypted = (
+                encrypted_refresh_token
+            )
+            authorization.access_token_expires_at = (
+                access_token_expires_at
+            )
+            authorization.refresh_token_expires_at = (
+                refresh_token_expires_at
+            )
+
         else:
             db.add(
                 GitHubAuthorization(
@@ -218,6 +255,7 @@ def github_callback(
         url="/",
         status_code=status.HTTP_303_SEE_OTHER,
     )
+
     response.delete_cookie(
         key=OAUTH_STATE_COOKIE,
         path="/auth/github/callback",
@@ -225,4 +263,5 @@ def github_callback(
         httponly=True,
         samesite="lax",
     )
+
     return response

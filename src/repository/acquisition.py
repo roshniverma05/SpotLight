@@ -17,6 +17,7 @@ from src.github.repositories import (
 from src.models.repository import RepositoryRef, RepositoryWorkspace
 from src.models.repository_record import RepositoryRecord
 from src.models.repository_version import RepositoryVersion
+from src.repository.paths import resolve_managed_workspace
 
 
 def _find_repository_record(
@@ -61,8 +62,13 @@ def _find_repository_version(
     return db.scalar(statement)
 
 
-def _workspace_exists(version: RepositoryVersion) -> bool:
-    return Path(version.workspace_path).is_dir()
+def _existing_managed_workspace(
+    version: RepositoryVersion,
+) -> Path | None:
+    try:
+        return resolve_managed_workspace(version.workspace_path)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _clone_repository(
@@ -81,8 +87,6 @@ def _clone_repository(
         f"{repository.repository}.git"
     )
 
-    # Pass authentication to this Git process only.
-    # Do not log this environment or its authentication header.
     encoded_credentials = base64.b64encode(
         f"x-access-token:{access_token}".encode("utf-8")
     ).decode("ascii")
@@ -102,11 +106,14 @@ def _clone_repository(
             env=git_env,
         )
         commit_sha = repo.head.commit.hexsha
-        return workspace_id, workspace_path, commit_sha
+
+        # Confirm the clone resolved inside the managed workspace.
+        managed_path = resolve_managed_workspace(workspace_path)
+
+        return workspace_id, managed_path, commit_sha
 
     except Exception:
         shutil.rmtree(workspace_path, ignore_errors=True)
-        # Avoid exposing Git command output or credentials in API errors.
         raise RuntimeError(
             "Repository clone failed. Check sanitized server logs."
         ) from None
@@ -161,13 +168,16 @@ def acquire_or_reuse_repository(
         commit_sha=current_commit_sha,
     )
 
-    if existing_version and _workspace_exists(existing_version):
-        return RepositoryWorkspace(
-            workspace_id=existing_version.workspace_id,
-            repository=repository,
-            workspace_path=Path(existing_version.workspace_path),
-            commit_sha=existing_version.commit_sha,
-        )
+    if existing_version:
+        existing_path = _existing_managed_workspace(existing_version)
+
+        if existing_path is not None:
+            return RepositoryWorkspace(
+                workspace_id=existing_version.workspace_id,
+                repository=repository,
+                workspace_path=existing_path,
+                commit_sha=existing_version.commit_sha,
+            )
 
     (
         workspace_id,
@@ -185,34 +195,43 @@ def acquire_or_reuse_repository(
             "Please retry the acquisition."
         )
 
-    if existing_version:
-        existing_version.workspace_id = workspace_id
-        existing_version.workspace_path = str(workspace_path)
+    try:
+        if existing_version:
+            existing_version.workspace_id = workspace_id
+            existing_version.workspace_path = str(workspace_path)
+            db.commit()
+            db.refresh(existing_version)
 
-        db.commit()
-        db.refresh(existing_version)
+            return RepositoryWorkspace(
+                workspace_id=existing_version.workspace_id,
+                repository=repository,
+                workspace_path=resolve_managed_workspace(
+                    existing_version.workspace_path
+                ),
+                commit_sha=existing_version.commit_sha,
+            )
 
-        return RepositoryWorkspace(
-            workspace_id=existing_version.workspace_id,
-            repository=repository,
-            workspace_path=Path(existing_version.workspace_path),
-            commit_sha=existing_version.commit_sha,
+        version = RepositoryVersion(
+            repository_id=repository_record.id,
+            commit_sha=acquired_commit_sha,
+            workspace_id=workspace_id,
+            workspace_path=str(workspace_path),
         )
 
-    version = RepositoryVersion(
-        repository_id=repository_record.id,
-        commit_sha=acquired_commit_sha,
-        workspace_id=workspace_id,
-        workspace_path=str(workspace_path),
-    )
+        db.add(version)
+        db.commit()
+        db.refresh(version)
 
-    db.add(version)
-    db.commit()
-    db.refresh(version)
+        return RepositoryWorkspace(
+            workspace_id=version.workspace_id,
+            repository=repository,
+            workspace_path=resolve_managed_workspace(
+                version.workspace_path
+            ),
+            commit_sha=version.commit_sha,
+        )
 
-    return RepositoryWorkspace(
-        workspace_id=version.workspace_id,
-        repository=repository,
-        workspace_path=Path(version.workspace_path),
-        commit_sha=version.commit_sha,
-    )
+    except Exception:
+        db.rollback()
+        shutil.rmtree(workspace_path, ignore_errors=True)
+        raise

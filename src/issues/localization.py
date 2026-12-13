@@ -1,5 +1,7 @@
+
 from pathlib import Path
 import re
+from typing import Iterator
 
 from src.issues.schemas import IssueInput, IssueLocalization
 from src.models.repository import RepositoryWorkspace
@@ -7,38 +9,21 @@ from src.models.repository import RepositoryWorkspace
 
 MAX_RELEVANT_FILES = 5
 MAX_RELEVANT_SYMBOLS = 10
+MAX_KEYWORDS = 40
+MAX_FILE_SIZE_BYTES = 1_000_000
 MIN_FILE_SCORE = 8
 
 SUPPORTED_EXTENSIONS = {
-    ".py",
-    ".js",
-    ".jsx",
-    ".ts",
-    ".tsx",
-    ".java",
-    ".go",
-    ".rs",
-    ".c",
-    ".h",
-    ".cpp",
-    ".cc",
-    ".cxx",
+    ".py", ".js", ".jsx", ".ts", ".tsx",
+    ".java", ".go", ".rs", ".c", ".h",
+    ".cpp", ".cc", ".cxx",
 }
 
 IGNORED_DIRECTORIES = {
-    ".git",
-    ".venv",
-    "venv",
-    "env",
-    "__pycache__",
-    "node_modules",
-    ".idea",
-    ".vscode",
-    "dist",
-    "build",
-    "target",
-    ".next",
-    "coverage",
+    ".git", ".venv", "venv", "env",
+    "__pycache__", "node_modules", ".idea",
+    ".vscode", "dist", "build", "target",
+    ".next", "coverage", "vendor",
 }
 
 
@@ -46,24 +31,15 @@ def localize_issue(
     issue: IssueInput,
     workspace: RepositoryWorkspace,
 ) -> IssueLocalization:
-    """
-    Locate the strongest repository candidates for a supplied issue.
+    """Find repository files and symbols relevant to a supplied issue."""
 
-    Candidate ranking considers:
-    - filename relevance
-    - directory/path relevance
-    - symbol relevance
-    - content relevance
-
-    Only candidates above the minimum confidence threshold are returned.
-    """
-
-    workspace_path = workspace.workspace_path
+    try:
+        workspace_path = Path(workspace.workspace_path).resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise ValueError("Repository workspace is unavailable.") from None
 
     if not workspace_path.is_dir():
-        raise ValueError(
-            f"Repository workspace does not exist: {workspace_path}"
-        )
+        raise ValueError("Repository workspace is unavailable.")
 
     issue_text = f"{issue.title} {issue.description}"
     keywords = _extract_keywords(issue_text)
@@ -75,6 +51,9 @@ def localize_issue(
 
     for source_file in _iter_source_files(workspace_path):
         try:
+            if source_file.stat().st_size > MAX_FILE_SIZE_BYTES:
+                continue
+
             content = source_file.read_text(
                 encoding="utf-8",
                 errors="ignore",
@@ -95,24 +74,12 @@ def localize_issue(
         if score < MIN_FILE_SCORE:
             continue
 
-        matching_symbols = _rank_symbols(
-            symbols=symbols,
-            keywords=keywords,
-        )
+        matching_symbols = _rank_symbols(symbols, keywords)
 
-        candidates.append(
-            (
-                score,
-                source_file,
-                matching_symbols,
-            )
-        )
+        candidates.append((score, source_file, matching_symbols))
 
     candidates.sort(
-        key=lambda item: (
-            -item[0],
-            str(item[1]).lower(),
-        )
+        key=lambda item: (-item[0], str(item[1]).lower())
     )
 
     selected = candidates[:MAX_RELEVANT_FILES]
@@ -127,14 +94,10 @@ def localize_issue(
     for _, _, symbols in selected:
         relevant_symbols.extend(symbols)
 
-    relevant_symbols = _unique(relevant_symbols)[
-        :MAX_RELEVANT_SYMBOLS
-    ]
-
     return IssueLocalization(
         issue=issue,
         relevant_files=relevant_files,
-        relevant_symbols=relevant_symbols,
+        relevant_symbols=_unique(relevant_symbols)[:MAX_RELEVANT_SYMBOLS],
     )
 
 
@@ -145,69 +108,50 @@ def _calculate_file_score(
     symbols: list[str],
     keywords: list[str],
 ) -> int:
-    """Score a file according to its relevance to the issue."""
+    """Score a file using filename, path, symbol and content relevance."""
 
     score = 0
-
     filename = source_file.stem.lower()
 
     relative_path = source_file.relative_to(
         workspace_path
     ).as_posix().lower()
 
-    path_parts = re.split(
-        r"[/\\._-]+",
-        relative_path,
-    )
-
+    path_parts = re.split(r"[/\\._-]+", relative_path)
     content_lower = content.lower()
 
     for keyword in keywords:
-        keyword_lower = keyword.lower()
-
-        # Strongest signal: exact filename match.
-        if keyword_lower == filename:
+        if keyword == filename:
             score += 20
-        elif keyword_lower in filename:
+        elif keyword in filename:
             score += 12
 
-        # Directory/path match.
-        if keyword_lower in path_parts:
+        if keyword in path_parts:
             score += 6
 
-        # Symbol match.
         for symbol in symbols:
             symbol_lower = symbol.lower()
 
-            if keyword_lower == symbol_lower:
+            if keyword == symbol_lower:
                 score += 15
-            elif keyword_lower in symbol_lower:
+            elif keyword in symbol_lower:
                 score += 8
 
-        # Content match.
         occurrences = len(
             re.findall(
-                rf"\b{re.escape(keyword_lower)}\b",
+                rf"\b{re.escape(keyword)}\b",
                 content_lower,
             )
         )
-
-        # Content alone cannot dominate the score.
         score += min(occurrences, 3)
 
     return score
 
 
 def _extract_keywords(text: str) -> list[str]:
-    """Extract meaningful technical terms from issue text."""
+    """Extract meaningful technical keywords from issue text."""
 
-    normalized = text.lower()
-
-    normalized = re.sub(
-        r"[/_.:-]+",
-        " ",
-        normalized,
-    )
+    normalized = re.sub(r"[/\_.:-]+", " ", text.lower())
 
     words = re.findall(
         r"[a-zA-Z][a-zA-Z0-9]{2,}",
@@ -215,68 +159,28 @@ def _extract_keywords(text: str) -> list[str]:
     )
 
     stop_words = {
-        "the",
-        "and",
-        "for",
-        "with",
-        "this",
-        "that",
-        "from",
-        "when",
-        "then",
-        "have",
-        "has",
-        "does",
-        "not",
-        "was",
-        "were",
-        "are",
-        "is",
-        "can",
-        "could",
-        "should",
-        "would",
-        "will",
-        "into",
-        "user",
-        "users",
-        "issue",
-        "error",
-        "problem",
-        "please",
-        "unable",
-        "working",
-        "works",
-        "function",
-        "application",
-        "system",
-        "valid",
-        "enter",
-        "entered",
-        "credentials",
+        "the", "and", "for", "with", "this", "that",
+        "from", "when", "then", "have", "has", "does",
+        "not", "was", "were", "are", "can", "could",
+        "should", "would", "will", "into", "user", "users",
+        "issue", "error", "problem", "please", "unable",
+        "working", "works", "function", "application",
+        "system", "valid", "enter", "entered", "credentials",
     }
 
     return _unique(
-        word
-        for word in words
-        if word not in stop_words
-    )
+        word for word in words if word not in stop_words
+    )[:MAX_KEYWORDS]
 
 
 def _extract_symbols(content: str) -> list[str]:
-    """Extract common functions, classes and JavaScript components."""
+    """Extract common Python, JavaScript and TypeScript symbols."""
 
     patterns = [
-        r"^\s*(?:async\s+)?def\s+"
+        r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)",
+        r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)",
+        r"^\s*(?:export\s+)?(?:default\s+)?function\s+"
         r"([A-Za-z_][A-Za-z0-9_]*)",
-
-        r"^\s*class\s+"
-        r"([A-Za-z_][A-Za-z0-9_]*)",
-
-        r"^\s*(?:export\s+)?"
-        r"(?:default\s+)?function\s+"
-        r"([A-Za-z_][A-Za-z0-9_]*)",
-
         r"^\s*(?:export\s+)?const\s+"
         r"([A-Za-z_][A-Za-z0-9_]*)\s*=",
     ]
@@ -285,11 +189,7 @@ def _extract_symbols(content: str) -> list[str]:
 
     for pattern in patterns:
         symbols.extend(
-            re.findall(
-                pattern,
-                content,
-                re.MULTILINE,
-            )
+            re.findall(pattern, content, re.MULTILINE)
         )
 
     return _unique(symbols)
@@ -299,7 +199,7 @@ def _rank_symbols(
     symbols: list[str],
     keywords: list[str],
 ) -> list[str]:
-    """Rank symbols according to issue relevance."""
+    """Rank extracted symbols by keyword relevance."""
 
     ranked: list[tuple[int, str]] = []
 
@@ -308,51 +208,49 @@ def _rank_symbols(
         score = 0
 
         for keyword in keywords:
-            keyword_lower = keyword.lower()
-
-            if keyword_lower == symbol_lower:
+            if keyword == symbol_lower:
                 score += 15
-            elif keyword_lower in symbol_lower:
+            elif keyword in symbol_lower:
                 score += 8
 
-        if score > 0:
-            ranked.append(
-                (score, symbol)
-            )
+        if score:
+            ranked.append((score, symbol))
 
-    ranked.sort(
-        key=lambda item: (
-            -item[0],
-            item[1].lower(),
-        )
-    )
+    ranked.sort(key=lambda item: (-item[0], item[1].lower()))
 
-    return [
-        symbol
-        for _, symbol in ranked
-    ]
+    return [symbol for _, symbol in ranked]
 
 
-def _iter_source_files(workspace_path: Path):
-    """Yield supported source files while skipping generated/vendor folders."""
+def _iter_source_files(
+    workspace_path: Path,
+) -> Iterator[Path]:
+    """Yield supported source files without following symlinks."""
 
     for path in workspace_path.rglob("*"):
-        if not path.is_file():
+        relative_parts = path.relative_to(workspace_path).parts
+
+        if any(
+            part.lower() in IGNORED_DIRECTORIES
+            for part in relative_parts[:-1]
+        ):
+            continue
+
+        if path.is_symlink() or not path.is_file():
             continue
 
         if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
             continue
 
-        if any(
-            part.lower() in IGNORED_DIRECTORIES
-            for part in path.parts
-        ):
+        try:
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(workspace_path)
+        except (OSError, ValueError, RuntimeError):
             continue
 
-        yield path
+        yield resolved
 
 
 def _unique(values) -> list[str]:
-    """Return unique values while preserving order."""
+    """Return unique values while preserving their original order."""
 
     return list(dict.fromkeys(values))

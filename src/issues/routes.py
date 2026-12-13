@@ -1,3 +1,4 @@
+
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -5,11 +6,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.analysis.service import analyze_repository
-from src.auth.dependencies import get_current_user
-from src.database import SessionLocal
+from src.auth.dependencies import get_current_user, get_db
 from src.issues.localization import localize_issue
 from src.issues.models import IssueDetectionResult
 from src.issues.schemas import IssueInput, IssueLocalization
+from src.issues.service import detect_repository_issues
 from src.models.repository import RepositoryRef, RepositoryWorkspace
 from src.models.repository_record import RepositoryRecord
 from src.models.repository_version import RepositoryVersion
@@ -21,14 +22,6 @@ router = APIRouter(
     prefix="/issues",
     tags=["Issue Detection"],
 )
-
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
 
 
 def _get_workspace(
@@ -94,14 +87,12 @@ def _get_workspace(
     "/repository",
     response_model=IssueDetectionResult,
 )
-def detect_repository_issues(
+def detect_repository_issues_endpoint(
     selection: RepositorySelectionRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """
-    Detect issues discovered directly from repository analysis.
-    """
+    """Detect issues from static repository analysis."""
 
     workspace = _get_workspace(
         selection=selection,
@@ -111,16 +102,15 @@ def detect_repository_issues(
 
     try:
         analysis_result = analyze_repository(workspace)
+        return detect_repository_issues(analysis_result)
 
-        from src.issues.service import detect_repository_issues as detect
-
-        return detect(analysis_result)
-
-    except Exception as exc:
+    except Exception:
+        # Keep internal exception details out of the API response.
+        # FastAPI/server logging should retain the diagnostic traceback.
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Repository issue detection failed.",
-        ) from exc
+        ) from None
 
 
 @router.post(
@@ -133,10 +123,7 @@ def localize_supplied_issue(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """
-    Locate repository files and symbols relevant to a supplied
-    GitHub/user issue.
-    """
+    """Find repository files and symbols relevant to a supplied issue."""
 
     workspace = _get_workspace(
         selection=selection,
@@ -150,8 +137,14 @@ def localize_supplied_issue(
             workspace=workspace,
         )
 
-    except Exception as exc:
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Issue localization failed.",
-        ) from exc
+        ) from None

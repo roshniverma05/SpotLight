@@ -1,12 +1,11 @@
-from pathlib import Path
-from uuid import UUID
+
+import requests
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from src.auth.dependencies import get_current_user
-from src.database import SessionLocal
+from src.auth.dependencies import get_current_user, get_db
 from src.github.access import execute_with_github_access
 from src.github.repositories import (
     get_github_repository,
@@ -21,6 +20,7 @@ from src.models.repository_version import RepositoryVersion
 from src.models.user import User
 from src.repository.acquisition import acquire_or_reuse_repository
 from src.repository.discovery import discover_repository
+from src.repository.paths import resolve_managed_workspace
 
 
 router = APIRouter(
@@ -29,17 +29,9 @@ router = APIRouter(
 )
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
 def _get_github_authorization(
     db: Session,
-    user_id: UUID,
+    user_id,
 ) -> GitHubAuthorization:
     authorization = db.scalar(
         select(GitHubAuthorization).where(
@@ -54,6 +46,16 @@ def _get_github_authorization(
         )
 
     return authorization
+
+
+def _github_error_status(exc: requests.HTTPError) -> int:
+    """Map GitHub HTTP errors without treating server errors as missing repos."""
+    response = exc.response
+
+    if response is not None and response.status_code == 404:
+        return status.HTTP_404_NOT_FOUND
+
+    return status.HTTP_502_BAD_GATEWAY
 
 
 @router.get("")
@@ -72,11 +74,11 @@ def list_repositories(
             authorization=authorization,
             operation=list_github_repositories,
         )
-    except Exception as exc:
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Unable to retrieve repositories from GitHub.",
-        ) from exc
+        ) from None
 
     return [
         {
@@ -114,11 +116,20 @@ def select_repository(
                 repository=selection.repository,
             ),
         )
-    except Exception as exc:
+    except requests.HTTPError as exc:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Selected repository is not accessible.",
-        ) from exc
+            status_code=_github_error_status(exc),
+            detail=(
+                "Selected repository was not found."
+                if _github_error_status(exc) == status.HTTP_404_NOT_FOUND
+                else "Unable to verify the selected repository with GitHub."
+            ),
+        ) from None
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unable to verify the selected repository with GitHub.",
+        ) from None
 
     return RepositoryRef(
         provider="github",
@@ -156,14 +167,12 @@ def acquire_repository(
                 access_token=access_token,
             ),
         )
-
-    except Exception as exc:
+    except Exception:
         db.rollback()
-
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Repository acquisition failed.",
-        ) from exc
+        ) from None
 
 
 @router.post("/discover")
@@ -240,23 +249,21 @@ def discover_selected_repository(
         if repository_version is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=(
-                    "Current repository version has not been acquired yet."
-                ),
+                detail="Current repository version has not been acquired yet.",
             )
 
-        workspace_path = Path(
-            repository_version.workspace_path
-        )
-
-        if not workspace_path.is_dir():
+        try:
+            workspace_path = resolve_managed_workspace(
+                repository_version.workspace_path
+            )
+        except (OSError, RuntimeError, ValueError):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=(
-                    "The acquired workspace no longer exists. "
+                    "The acquired workspace is unavailable. "
                     "Acquire the repository again."
                 ),
-            )
+            ) from None
 
         workspace = RepositoryWorkspace(
             workspace_id=repository_version.workspace_id,
@@ -265,9 +272,7 @@ def discover_selected_repository(
             commit_sha=repository_version.commit_sha,
         )
 
-        profile = discover_repository(
-            workspace
-        )
+        profile = discover_repository(workspace)
 
         return {
             "workspace_id": workspace.workspace_id,
@@ -282,8 +287,8 @@ def discover_selected_repository(
     except HTTPException:
         raise
 
-    except Exception as exc:
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Repository discovery failed.",
-        ) from exc
+        ) from None

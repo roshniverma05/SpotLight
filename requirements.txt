@@ -17,3 +17,4 @@ PyJWT
 cryptography
 pip-audit>=2.10.1
 lizard>=1.17.0
+tiktoken==0.14.0

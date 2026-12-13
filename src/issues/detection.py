@@ -1,3 +1,4 @@
+
 from uuid import uuid4
 
 from src.analysis.models import Finding
@@ -7,9 +8,7 @@ from src.issues.models import Issue, IssueDetectionResult
 def detect_issues_from_findings(
     findings: list[Finding],
 ) -> IssueDetectionResult:
-    """
-    Convert repository analysis findings into normalized issues.
-    """
+    """Convert repository analysis findings into normalized issues."""
 
     issues: list[Issue] = []
 
