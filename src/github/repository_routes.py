@@ -21,6 +21,10 @@ from src.models.user import User
 from src.repository.acquisition import acquire_or_reuse_repository
 from src.repository.discovery import discover_repository
 from src.repository.paths import resolve_managed_workspace
+from src.repository.integrity import (
+    WorkspaceIntegrityError,
+    validate_workspace_integrity,
+)
 
 
 router = APIRouter(
@@ -256,6 +260,15 @@ def discover_selected_repository(
             workspace_path = resolve_managed_workspace(
                 repository_version.workspace_path
             )
+            workspace_path = validate_workspace_integrity(
+                workspace_path,
+                repository_version.commit_sha,
+            )
+        except WorkspaceIntegrityError:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Workspace integrity check failed. Reacquire the repository.",
+            ) from None
         except (OSError, RuntimeError, ValueError):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

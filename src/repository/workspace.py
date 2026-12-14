@@ -8,6 +8,10 @@ from src.models.repository import RepositoryRef, RepositoryWorkspace
 from src.models.repository_record import RepositoryRecord
 from src.models.repository_version import RepositoryVersion
 from src.repository.paths import resolve_managed_workspace
+from src.repository.integrity import (
+    WorkspaceIntegrityError,
+    validate_workspace_integrity,
+)
 
 
 def get_latest_workspace(
@@ -47,6 +51,21 @@ def get_latest_workspace(
         workspace_path = resolve_managed_workspace(
             version.workspace_path
         )
+
+        workspace_path = validate_workspace_integrity(
+            workspace_path,
+            version.commit_sha,
+        )
+
+    except WorkspaceIntegrityError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Repository workspace integrity check failed. "
+                "Please reacquire the repository."
+            ),
+        ) from None
+
     except (OSError, RuntimeError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
